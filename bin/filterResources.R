@@ -220,6 +220,8 @@ load_filter_resources <- function(directory, config) {
     if(!identical(stats$region_filter_threshold_file[rows], basename(paths)))
       stop("Prepared genome filter order does not match the configuration", call. = FALSE)
     stats$region_filter_threshold_file[rows] <- paths
+    # Tibble subassignment reorders attributes. Keep the original QS2 layout.
+    attributes(stats) <- attributes(manifest$stats)
   }
   list(read = read_product, vcf_files = manifest$vcf_files, stats = stats)
 }

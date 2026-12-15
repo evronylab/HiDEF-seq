@@ -28,6 +28,7 @@ suppressPackageStartupMessages(library(tidyverse))
 ### Load custom shared functions
 ######################
 source(Sys.which("sharedFunctions.R"))
+source(Sys.which("filterResources.R"))
 
 ######################
 ### Load configuration
@@ -49,6 +50,8 @@ option_list = list(
 	            help="chromgroup to analyze"),
 	make_option(c("-v", "--filtergroup_toanalyze"), type = "character", default=NULL,
 	            help="filtergroup to analyze"),
+	make_option(c("-p", "--prepared"), type = "character", default=NULL,
+	            help="directory from prepareFilterResources.R (optional for standalone use)"),
 	make_option(c("-o", "--output"), type = "character", default=NULL,
 							help="output qs2 file")
 )
@@ -71,23 +74,6 @@ BSgenome_name <- get_bsgenome_name(yaml.config)
 suppressPackageStartupMessages(library(BSgenome_name,character.only=TRUE,lib.loc=reference_cache_dir(yaml.config)))
 
 #Load miscellaneous configuration parameters
- #chromosomes to analyze
-chroms_toanalyze <- yaml.config$chromgroups %>%
-	enframe %>%
-	unnest_wider(value) %>%
-	filter(chromgroup == !!chromgroup_toanalyze) %>%
-	pull(chroms) %>%
-	str_split_1(",") %>%
-	str_trim
-
- #GRanges of chroms to analyze, required as input for some analyses
-genome_chromgroup.gr <- BSgenome_name %>%
-	get %>%
-	seqinfo %>%
-	GRanges %>%
-	unname %>%
-	filter(seqnames %in% !!chroms_toanalyze)
-
  #individual_id of this sample_id
 individual_id_toanalyze <- yaml.config$samples %>%
 	modify_tree(leaf = as.character) %>%
@@ -95,13 +81,21 @@ individual_id_toanalyze <- yaml.config$samples %>%
   filter(sample_id == sample_id_toanalyze) %>%
   pull(individual_id)
 
- #cache_dir
-cache_dir <- str_c(yaml.config$cache_dir,"/")
+filter_config <- genome_filter_config(yaml.config, get(BSgenome_name), individual_id_toanalyze,
+                                      chromgroup_toanalyze, filtergroup_toanalyze)
+chroms_toanalyze <- filter_config$chromosomes
+genome_chromgroup.gr <- filter_config$genome_ranges
+filtergroup_toanalyze_config <- filter_config$settings
+region_read_filters_config <- filter_config$read_rules
+region_genome_filters_config <- filter_config$genome_rules
 
- #germline vcf filter parameters
-germline_vcf_types_config <- yaml.config$germline_vcf_types %>%
-  enframe(name=NULL) %>%
-  unnest_wider(value)
+# Standalone runs build the same resources in R's session temporary directory.
+filter_dir <- opt$prepared
+if(is.null(filter_dir)){
+  filter_dir <- tempfile("filter-resources-")
+  prepare_filter_resources(yaml.config, get(BSgenome_name), filter_config, filter_dir)
+}
+filter_resources <- load_filter_resources(filter_dir, filter_config)
 
  #call types (restrict to selected chromgroup_toanalyze and filtergroup_toanalyze
 call_types_toanalyze <- yaml.config$call_types %>%
@@ -114,27 +108,6 @@ call_types_toanalyze <- yaml.config$call_types %>%
 		filtergroup == filtergroup_toanalyze
 		) %>%
 	mutate(filtergroup = filtergroup %>% factor)
-
- #filter group parameters (restrict to selected filtergroup_toanalyze)
-filtergroup_toanalyze_config <- yaml.config$filtergroups %>%
-  enframe(name=NULL) %>%
-  unnest_wider(value) %>%
-	filter(filtergroup == filtergroup_toanalyze)
-  
- #region filter parameters (restrict to selected chromgroup_toanalyze and filtergroup_toanalyze)
-region_read_filters_config <- region_filter_config(yaml.config, "read_filters") %>%
-  mutate(region_filter_threshold_file = cache_file(str_c(cache_dir,basename(region_filter_file),".bin",binsize,".",threshold,".bw"), yaml.config)) %>%
-	filter(
-	  applyto_chromgroups == "all" | (applyto_chromgroups %>% str_split(",") %>% map(str_trim) %>% map_lgl(~ !!chromgroup_toanalyze %in% .x)),
-	  applyto_filtergroups == "all" | (applyto_filtergroups %>% str_split(",") %>% map(str_trim) %>% map_lgl(~ !!filtergroup_toanalyze %in% .x))
-	)
-
-region_genome_filters_config <- region_filter_config(yaml.config, "genome_filters") %>%
-  mutate(region_filter_threshold_file = cache_file(str_c(cache_dir,basename(region_filter_file),".bin",binsize,".",threshold,".bw"), yaml.config)) %>%
-	filter(
-	  applyto_chromgroups == "all" | (applyto_chromgroups %>% str_split(",") %>% map(str_trim) %>% map_lgl(~ !!chromgroup_toanalyze %in% .x)),
-	  applyto_filtergroups == "all" | (applyto_filtergroups %>% str_split(",") %>% map(str_trim) %>% map_lgl(~ !!filtergroup_toanalyze %in% .x))
-	)
 
 #Display basic configuration parameters
 cat("> Processing:\n")
@@ -410,39 +383,6 @@ molecule_stats <- extractedCalls %>%
 	pluck("molecule_stats") %>%
 	filter(chromgroup %in% c(chromgroup_toanalyze,"all_chromgroups","all_chroms"))
 
-#Create tibble to track genome region filter stats and initialize with stats for whole genome and for chromgroup.
-genome_numbases <- BSgenome_name %>%
-	get %>%
-	seqinfo %>%
-	GRanges %>%
-	width %>%
-	sum
-
-chromgroup_toanalyze_numbases <- genome_chromgroup.gr %>%
-	width %>%
-	sum
-
-region_genome_filter_stats <- tibble(
-	filter = "None (whole genome)",
-	binsize = NA,
-	threshold = NA,
-	padding = NA,
-	region_filter_threshold_file = NA,
-	num_genomebases_individually_filtered = 0L,
-	num_genomebases_remaining = genome_numbases
-) %>%
-	bind_rows(
-		tibble(
-			filter = "chromgroup",
-			binsize = NA,
-			threshold = NA,
-			padding = NA,
-			region_filter_threshold_file = NA,
-			num_genomebases_individually_filtered = genome_numbases - chromgroup_toanalyze_numbases,
-			num_genomebases_remaining = chromgroup_toanalyze_numbases
-		)
-	)
-
 rm(extractedCalls)
 invisible(gc())
 
@@ -639,78 +579,12 @@ cat("DONE\n")
 ######################
 cat("## Applying germline VCF variant filters...")
 
-#Load germline VCF filter data
-germline_vcf_variants <- qs_read(cache_file(
-	str_c(
-		cache_dir,
-		individual_id_toanalyze,".",
-		yaml.config$individuals %>%
-			map(~ .x[c("individual_id", "germline_bam_file")]) %>%
-			modify_tree(leaf = as.character) %>%
-			bind_rows %>%
-			filter(individual_id == individual_id_toanalyze) %>%
-			pull(germline_bam_file) %>%
-			unique %>%
-			basename,
-		".germline_vcf_variants.qs2"
-		)
-	, yaml.config)) %>%
-  as_tibble
-  
-#Filter to keep germline VCF variants that pass configured germline VCF filters and keep only columns necessary for downstream filtering
-if(nrow(germline_vcf_variants) > 0){
-germline_vcf_variants <- germline_vcf_variants  %>%
-  group_by(germline_vcf_type) %>% #split by germline_vcf_type
-  nest %>%
-  deframe %>%
-  imap(
-    function(x,idx){
-      filters <- germline_vcf_types_config %>% filter(germline_vcf_type == idx)
-      
-      x %>%
-        filter(
-          (
-            call_class == "SBS" &
-              vcf_filter_matches(FILTER, filters$SBS_FILTERS %>% unlist) &
-              Depth >= filters$SBS_min_Depth &
-              GQ >= filters$SBS_min_GQ &
-              VAF >= filters$SBS_min_VAF &
-              QUAL >= filters$SBS_min_QUAL
-          ) |
-          (
-            call_class == "indel" &
-              vcf_filter_matches(FILTER, filters$indel_FILTERS %>% unlist) &
-              Depth >= filters$indel_min_Depth &
-              GQ >= filters$indel_min_GQ &
-              VAF >= filters$indel_min_VAF &
-              QUAL >= filters$indel_min_QUAL
-          )
-        ) %>%
-        select(seqnames,start,end,ref_plus_strand,alt_plus_strand,call_class,call_type,germline_vcf_file) %>%
-        distinct #in case atomization/multi-allelic records created duplicate records
-    }
-  ) %>%
-  bind_rows(.id="germline_vcf_type") #Combine back to one tibble
-}else{
-	germline_vcf_variants <- tibble(
-		germline_vcf_type = character(),
-		seqnames = character(),
-		start = integer(),
-		end = integer(),
-		ref_plus_strand = character(),
-		alt_plus_strand = character(),
-		call_class = factor(),
-		call_type = factor(),
-		germline_vcf_file = factor()
-	)
-}
+germline_vcf_variants <- filter_resources$read("variants")
 
 #Annotate calls matching germline VCF variants, and for MDB calls set germline_vcf.passfilter = TRUE regardless if there is a matching germline VCF variant, since we do not want to filter out MDBs just because they are in the location of a germline variant.
 calls <- calls %>%
   left_join(
     germline_vcf_variants %>%
-      # Only summarize variants matching this chunk's calls. Keep the full table
-      # above for later per-file indel filters and whole-genome statistics.
       semi_join(
         calls %>% select(seqnames,start,end,ref_plus_strand,alt_plus_strand),
         by = join_by(seqnames,start,end,ref_plus_strand,alt_plus_strand)
@@ -728,6 +602,7 @@ calls <- calls %>%
     germline_vcf.passfilter = germline_vcf.passfilter %>% replace_na(TRUE),
     germline_vcf.passfilter = if_else(call_class == "MDB", TRUE, germline_vcf.passfilter)
     )
+rm(germline_vcf_variants)
 
 cat("DONE\n")
 
@@ -870,9 +745,6 @@ bam.gr.filtertrack <- bam %>%
 		seqinfo=BSgenome_name %>% get %>% seqinfo
 	)
 
-#Create genome GRanges of selected chroms_toanalyze to track genome region filtering
-genome_chromgroup.gr.filtertrack <- genome_chromgroup.gr
-
 #Convert calls tibble back to GRanges, keeping only metadata columns necessary for its subsequent use
 calls.gr <- calls %>%
 	makeGRangesFromDataFrame(
@@ -890,40 +762,17 @@ cat("## Applying genome 'N' base sequence filter...")
 
 passfilter_label <- "region_genome_filter_Nbases.passfilter"
 
-#Count N bases across the full reference for whole-genome filtering statistics,
-#including tasks that analyze only one chromosome group.
-region_genome_filter <- load_reference_summary(
-  yaml.config, get(BSgenome_name), "n_ranges")$n_ranges
+region_genome_filter <- filter_resources$read("nbases")
 
 #Subtract regions from filter trackers
 bam.gr.filtertrack <- bam.gr.filtertrack %>%
 	GRanges_subtract(region_genome_filter, ignore.strand=TRUE)
-
-genome_chromgroup.gr.filtertrack <- genome_chromgroup.gr.filtertrack %>%
-	GRanges_subtract(region_genome_filter)
 
 #Annotate filtered calls. Annotates even if partial overlap (relevant for deletions).
 calls[[passfilter_label]] <- ! overlapsAny_bymcols(
 	calls.gr, region_genome_filter,
 	ignore.strand = TRUE
 )
-
-#Record number of filtered genome bases to stats
-region_genome_filter_stats <- region_genome_filter_stats %>%
-  bind_rows(
-  	tibble(
-  		filter = "Nbases",
-  		binsize = NA,
-  		threshold = NA,
-  		padding = NA,
-  		num_genomebases_individually_filtered = region_genome_filter %>%
-  			width %>%
-  			sum,
-  		num_genomebases_remaining = genome_chromgroup.gr.filtertrack %>%
-  			width %>%
-  			sum
-  	)
-	)
 
 #Record number of molecule reference space bases remaining after filter
 molecule_stats <- molecule_stats %>%
@@ -1223,37 +1072,13 @@ cat("## Applying germline BAM total reads (coverage) filter...")
 
 passfilter_label <- "min_germlineBAM_TotalReads.passfilter"
 
-#Load germline BAM samtools mpileup bigwig; only bases failing filter due to memory constraints.
-germline_bam_samtools_mpileup_file <- cache_dir %>%
-	str_c(
-		yaml.config$individuals %>%
-			map(~ .x[c("individual_id", "germline_bam_file")]) %>%
-			modify_tree(leaf = as.character) %>%
-			bind_rows %>%
-			filter(individual_id == individual_id_toanalyze) %>%
-			pull(germline_bam_file) %>%
-			unique %>%
-			basename,
-		".bw"
-	) %>% cache_file(yaml.config)
-
-germline_bam_samtools_mpileup_filter <- load_germline_coverage_filter(
-  yaml.config, individual_id_toanalyze,
-  filtergroup_toanalyze_config$min_germlineBAM_TotalReads,
-  germline_bam_samtools_mpileup_file)
-
-# Assign full-reference Seqinfo to the prepared intervals.
-seqlevels(germline_bam_samtools_mpileup_filter) <- seqlevels(genome_chromgroup.gr)
-seqinfo(germline_bam_samtools_mpileup_filter) <- seqinfo(genome_chromgroup.gr)
+germline_bam_samtools_mpileup_filter <- filter_resources$read("coverage")
 
 #Subtract filtered regions from filter trackers
 bam.gr.filtertrack.indelanalysis <- bam.gr.filtertrack.indelanalysis %>%
 	GRanges_subtract(germline_bam_samtools_mpileup_filter,ignore.strand = TRUE)
 
 bam.gr.filtertrack.nonindelanalysis <- bam.gr.filtertrack.nonindelanalysis %>%
-	GRanges_subtract(germline_bam_samtools_mpileup_filter,ignore.strand = TRUE)
-
-genome_chromgroup.gr.filtertrack <- genome_chromgroup.gr.filtertrack %>%
 	GRanges_subtract(germline_bam_samtools_mpileup_filter,ignore.strand = TRUE)
 
 #Annotate calls with germline BAM samtools mpileup bigwig filter. For insertions, left and right flanking bases, and for deletions, the deleted bases, in genome reference space must pass the filter.
@@ -1268,23 +1093,6 @@ calls[[passfilter_label]] <- ! overlapsAny_bymcols(
 	germline_bam_samtools_mpileup_filter,
 	ignore.strand = TRUE
 )
-
-#Record number of filtered genome bases to stats
-region_genome_filter_stats <- region_genome_filter_stats %>%
-	bind_rows(
-		tibble(
-			filter = "min_germlineBAM_TotalReads",
-			binsize = NA,
-			threshold = NA,
-			padding = NA,
-			num_genomebases_individually_filtered = germline_bam_samtools_mpileup_filter %>%
-				width %>%
-				sum,
-			num_genomebases_remaining = genome_chromgroup.gr.filtertrack %>%
-				width %>%
-				sum
-		)
-	)
 
 #Record number of molecule reference space bases remaining after filters
 molecule_stats <- molecule_stats %>%
@@ -1321,18 +1129,8 @@ variant_regions_bcftools_mpileup <- calls %>%
 	select(seqnames,start_refspace,end_refspace)
 
 #Load germline BAM bcftools mpileup VCF
-germline_bam_bcftools_mpileup_file <- cache_dir %>%
-	str_c(
-		yaml.config$individuals %>%
-			map(~ .x[c("individual_id", "germline_bam_file")]) %>%
-			modify_tree(leaf = as.character) %>%
-			bind_rows %>%
-			filter(individual_id == individual_id_toanalyze) %>%
-			pull(germline_bam_file) %>%
-			unique %>%
-			basename,
-		".vcf.gz"
-	) %>% cache_file(yaml.config)
+germline_bam_bcftools_mpileup_file <- cache_file(
+  str_c(yaml.config$cache_dir, "/", filter_config$bam, ".vcf.gz"), yaml.config)
 
 germline_bam_bcftools_mpileup_filter <- load_vcf(
 	vcf_file = germline_bam_bcftools_mpileup_file,
@@ -1671,76 +1469,11 @@ cat("## Applying germline VCF indel region filters...")
 bam.gr.filtertrack.indelanalysis.except_germline_filters <- bam.gr.filtertrack.indelanalysis
 bam.gr.filtertrack.nonindelanalysis.except_germline_filters <- bam.gr.filtertrack.nonindelanalysis
 
-#Split germline_vcf_variants by germline_vcf_file
-germline_vcf_variants <- germline_vcf_variants  %>%
-	group_by(germline_vcf_file) %>% 
-	nest %>%
-	deframe
+# Iterate over whole-reference VCF sources, including files with an empty local mask.
+for(i in seq_along(filter_resources$vcf_files)){
+	passfilter_label <- str_c("germline_vcf_indel_region_filter_", filter_resources$vcf_files[[i]], ".passfilter")
+	germline_vcf_indel_region_filter <- filter_resources$read("indel", i)
 
-for(i in names(germline_vcf_variants)){
-	
-	#Construct label for the newly created filter column
-	passfilter_label <- i %>%
-		basename %>%
-		str_c("germline_vcf_indel_region_filter_",.,".passfilter")
-	
-	#Extract germline VCF type and padding configuration
-	vcf_type <- germline_vcf_variants %>% pluck(i,"germline_vcf_type",1)
-	indel_ins_pad <- germline_vcf_types_config %>% filter(germline_vcf_type == vcf_type) %>% pull(indel_ins_pad)
-	indel_del_pad <- germline_vcf_types_config %>% filter(germline_vcf_type == vcf_type) %>% pull(indel_del_pad)
-	
-	#Create GRanges of insertions with configured padding
-	if(!is.na(indel_ins_pad)){
-		indel_ins_pad <- indel_ins_pad %>%
-			tibble(pad=.) %>%
-			extract(pad, into = c("m", "b"), regex = "m(\\d+)b(\\d+)", convert = TRUE)
-		
-		germline_vcf_ins_region_filter <- germline_vcf_variants %>%
-			pluck(i) %>%
-			filter(call_class=="indel", call_type == "insertion") %>%
-			mutate(
-				padding_m = indel_ins_pad$m * nchar(alt_plus_strand) %>% round %>% as.integer,
-				padding_b = indel_ins_pad$b,
-				start = start - pmax(padding_m,padding_b),
-				end = end + pmax(padding_m,padding_b)
-			)
-	}else{
-		germline_vcf_ins_region_filter <- germline_vcf_variants %>%
-			pluck(i) %>%
-			slice(0)
-	}
-	
-	#Create GRanges of deletions with configured padding
-	if(!is.na(indel_del_pad)){
-		indel_del_pad <- indel_del_pad %>%
-			tibble(pad=.) %>%
-			extract(pad, into = c("m", "b"), regex = "m(\\d+)b(\\d+)", convert = TRUE)
-		
-		germline_vcf_del_region_filter <- germline_vcf_variants %>%
-			pluck(i) %>%
-			filter(call_class=="indel", call_type == "deletion") %>%
-			mutate(
-				padding_m = indel_del_pad$m * nchar(ref_plus_strand) %>% round %>% as.integer,
-				padding_b = indel_del_pad$b,
-				start = start - pmax(padding_m,padding_b),
-				end = end + pmax(padding_m,padding_b)
-			)
-	}else{
-		germline_vcf_del_region_filter <- germline_vcf_variants %>%
-			pluck(i) %>%
-			slice(0)
-	}
-	
-	#Combine insertion and deletion GRanges with configured padding
-	germline_vcf_indel_region_filter <- bind_rows(germline_vcf_ins_region_filter, germline_vcf_del_region_filter) %>%
-		makeGRangesFromDataFrame(
-			seqinfo=BSgenome_name %>% get %>% seqinfo
-		) %>%
-		suppressWarnings %>% #remove warnings of out of bounds regions due to resize
-		trim %>%
-		normalize_exclusion_masks %>%
-		GenomicRanges::reduce(ignore.strand=TRUE)
-	
 	#Subtract filtered regions from filter trackers
 	bam.gr.filtertrack.indelanalysis <- bam.gr.filtertrack.indelanalysis %>%
 		GRanges_subtract(germline_vcf_indel_region_filter, ignore.strand = TRUE)
@@ -1748,31 +1481,12 @@ for(i in names(germline_vcf_variants)){
 	bam.gr.filtertrack.nonindelanalysis <- bam.gr.filtertrack.nonindelanalysis %>%
 		GRanges_subtract(germline_vcf_indel_region_filter, ignore.strand = TRUE)
 	
-	genome_chromgroup.gr.filtertrack <- genome_chromgroup.gr.filtertrack %>%
-		GRanges_subtract(germline_vcf_indel_region_filter)
-	
 	#Annotate filtered calls. Annotates even if partial overlap (relevant for deletions).
 	calls[[passfilter_label]] <- ! overlapsAny_bymcols(
 		calls.gr, germline_vcf_indel_region_filter,
 		ignore.strand = TRUE
 	)
-	
-	#Record number of filtered genome bases to stats
-	region_genome_filter_stats <- region_genome_filter_stats %>%
-		bind_rows(
-			tibble(
-				filter = str_c(i %>% basename,":indelregion"),
-				binsize = NA,
-				threshold = NA,
-				padding = NA,
-				num_genomebases_individually_filtered = germline_vcf_indel_region_filter %>%
-					width %>%
-					sum,
-				num_genomebases_remaining = genome_chromgroup.gr.filtertrack %>%
-					width %>%
-					sum
-			)
-		)
+	rm(germline_vcf_indel_region_filter)
 }
 
 #Update molecule stats
@@ -1788,10 +1502,6 @@ molecule_stats <- molecule_stats %>%
 		)
 	)
 
-rm(list = intersect(
-	c("germline_vcf_variants", "germline_vcf_ins_region_filter", "germline_vcf_del_region_filter", "germline_vcf_indel_region_filter"),
-	ls()
-))
 invisible(gc())
 
 cat("DONE\n")
@@ -1816,30 +1526,8 @@ for(i in seq_len(nrow(region_read_filters_config))){
 		str_extract("[0-9.]+$") %>%
 		as.numeric
 	
-	#Load region read filter bigwig
-	region_read_filter <- region_read_filters_config %>%
-		pluck("region_filter_threshold_file",i) %>%
-		import(format = "bigWig") %>%
-		{
-			seqlevels(.) <- seqlevels(genome_chromgroup.gr)
-			seqinfo(.) <- seqinfo(genome_chromgroup.gr)
-			.
-		} %>%
-		
-		#Add padding
-		resize(
-			width = width(.) + 2 * (region_read_filters_config %>% pluck("padding",i)),
-			fix="center"
-		) %>%
-		suppressWarnings %>% #remove warnings of out of bounds regions due to resize
-		trim %>%
-		normalize_exclusion_masks %>%
-		GenomicRanges::reduce(ignore.strand=TRUE) %>%
-		
-		#Create a logical TRUE/FALSE RLE of genomic bases covered so that the below binnedAverage function calculates, for each read, the fraction covered by the region_read_filter
-		coverage %>%
-		{. > 0}
-	
+	region_read_filter <- filter_resources$read("reads", i)
+
 	#Annotate which molecules pass the filter
 	bam <- bam %>%
 		left_join(
@@ -1998,26 +1686,8 @@ for(i in seq_len(nrow(region_genome_filters_config))){
 	#Construct label for the newly created filter column
 	passfilter_label <- region_filter_labels(region_genome_filters_config, "genome_filters")[[i]]
 	
-	#Load region read filter bigwig
-	region_genome_filter <- region_genome_filters_config %>%
-		pluck("region_filter_threshold_file",i) %>%
-		import(format = "bigWig") %>%
-		{
-			seqlevels(.) <- seqlevels(genome_chromgroup.gr)
-			seqinfo(.) <- seqinfo(genome_chromgroup.gr)
-			.
-		} %>%
-		
-		#Add padding
-		resize(
-			width = width(.) + 2 * (region_genome_filters_config %>% pluck("padding",i)),
-			fix="center"
-		) %>%
-		suppressWarnings %>% #remove warnings of out of bounds regions due to resize
-		trim %>%
-		normalize_exclusion_masks %>%
-		GenomicRanges::reduce(ignore.strand=TRUE)
-	
+	region_genome_filter <- filter_resources$read("genome", i)
+
 	#Subtract genome region filters from filter trackers
 	bam.gr.filtertrack.indelanalysis <- bam.gr.filtertrack.indelanalysis %>%
 		GRanges_subtract(region_genome_filter, ignore.strand=TRUE) #GRanges_subtract to retain run_id and zm columns
@@ -2033,9 +1703,6 @@ for(i in seq_len(nrow(region_genome_filters_config))){
 		bam.gr.filtertrack.nonindelanalysis.except_germline_filters <- bam.gr.filtertrack.nonindelanalysis.except_germline_filters %>%
 			GRanges_subtract(region_genome_filter, ignore.strand=TRUE)
 	}
-	
-	genome_chromgroup.gr.filtertrack <- genome_chromgroup.gr.filtertrack %>%
-		GRanges_subtract(region_genome_filter)
 	
 	#Annotate filtered calls. Annotates even if partial overlap (relevant for deletions).
 	calls[[passfilter_label]] <- ! overlapsAny_bymcols(
@@ -2054,24 +1721,6 @@ for(i in seq_len(nrow(region_genome_filters_config))){
 				bam.gr.filtertrack.input = bam.gr.filtertrack.nonindelanalysis,
 				stat_label.suffix = str_c("nonindelanalysis.",passfilter_label)
 			)
-		)
-	
-	#Record number of filtered genome bases to stats
-	region_genome_filter_stats <- region_genome_filter_stats %>%
-		bind_rows(
-			region_genome_filters_config %>%
-				slice(i) %>%
-				rename(filter = region_filter_file) %>%
-				mutate(
-					filter = filter %>% basename,
-					num_genomebases_individually_filtered = region_genome_filter %>%
-						width %>%
-						sum,
-					num_genomebases_remaining = genome_chromgroup.gr.filtertrack %>%
-						width %>%
-						sum
-				) %>%
-				select(-c(applyto_chromgroups,applyto_filtergroups))
 		)
 	
 	rm(region_genome_filter)
@@ -2247,6 +1896,10 @@ molecule_stats <- molecule_stats %>%
 			TRUE
 		}
 	)
+
+# Defer the full genome tracker until the intermediate output is assembled.
+genome_chromgroup.gr.filtertrack <- filter_resources$read("tracker")
+region_genome_filter_stats <- filter_resources$stats
 
 #Save output
 qs_save(

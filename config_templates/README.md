@@ -2,7 +2,7 @@
 
 Here, we describe the HiDEF-seq pipeline's parameters, which are configured in a [YAML-format](https://en.wikipedia.org/wiki/YAML) parameters file.
 
-We provide example template YAML files in this directory: a generic template (`hidef-seq_3.5.template.yaml`) and an hg38-focused template (`hidef-seq_3.5.template.hg38.yaml`) that capture commonly used settings for the hg38 reference genome.
+We provide a [generic YAML template](hidef-seq_3.6.template.yaml) and an [hg38 template](hidef-seq_3.6.template.hg38.yaml) with commonly used settings for the hg38 reference genome.
 
 Below, the `parameter[].subparameter` notation indicates that `parameter` is a list that can contain multiple `subparameter` items.
 
@@ -185,7 +185,9 @@ Filter groups enable creation of different sets of thresholds for basic molecule
 
 ## Region filter configuration
 
-Processed region filter bigWig files are prepared by the `prepareFilters` workflow for analysis based on the below settings and saved in `cache_dir` for future analyses. 
+`prepareRegionFilters` saves thresholded bigWig files in `cache_dir`. The `prepareFilterResources` step uses these files, germline variants, coverage and the reference to prepare the filters shared by analysis chunks. Each directory under `cache_dir/filter-resources/` corresponds to an individual, a configured `chromgroup` and a combination of filter settings. Filter groups with different coverage thresholds or different applicable region rules get separate directories.
+
+Chunk workers load lookup data for the selected chromosome group. The genome filter statistics still count bases excluded by each filter across the full reference and track the bases remaining in the selected group after each step.
 
 ### Region-based molecule filters
 

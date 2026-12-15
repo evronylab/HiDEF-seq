@@ -178,6 +178,24 @@ def shellQuote(value) {
   return "'" + value.toString().replace("'", "'\"'\"'") + "'"
 }
 
+def regionFilterProduct(region) {
+  return "${file(region.region_filter_file).name}.bin${region.binsize}.${region.threshold}.bw".toString()
+}
+
+// Match the ordered, applicable rules used by filterCalls.R. The selectors
+// themselves do not change a lookup once the rules have been selected.
+def applicableRegionFilters(groups, type, chromgroup, filtergroup, entries) {
+  def applies = { selector, name ->
+    selector == 'all' || selector.toString().split(',').any { it.trim() == name }
+  }
+  return (groups ?: []).collectMany { it[type] ?: [] }
+    .findAll { applies.call(it.applyto_chromgroups, chromgroup) && applies.call(it.applyto_filtergroups, filtergroup) }
+    .collect { rule ->
+      [track: entries[regionFilterProduct(rule)].key,
+       rule: rule.findAll { key, value -> !(key in ['applyto_chromgroups', 'applyto_filtergroups']) }]
+    }
+}
+
 def cachedBuild(entry, products, command) {
   def productOptions = products.collect { '--product ' + shellQuote(it) }.join(' ')
   return """
@@ -343,7 +361,7 @@ workflow {
   regionEntries = [:]
   (params.region_filters ?: []).each { group ->
     ((group.read_filters ?: []) + (group.genome_filters ?: [])).each { region ->
-      def product = "${file(region.region_filter_file).name}.bin${region.binsize}.${region.threshold}.bw".toString()
+      def product = regionFilterProduct(region)
       regionEntries[product] = makeCacheEntry.call('region-filter', 'prepareRegionFilters',
         [binsize: region.binsize, threshold: region.threshold, wiggletools: params.wiggletools_bin, wigToBigWig: params.wigToBigWig_bin],
         [region: region.region_filter_file, fai: params.genome_fai], [], [product])
@@ -432,10 +450,15 @@ workflow {
   }
 
   sample_to_individual = params.samples.collectEntries { [ (it.sample_id): it.individual_id ] }
+  individuals_by_id = params.individuals.groupBy { it.individual_id.toString() }
 
   provisional_run_sample_configs = params.runs.collectMany { run ->
     run.samples.collect { sample ->
       def sampleContext = "run '${run.run_id}', sample '${sample.sample_id}'"
+      // Match the R identifier conversion, then use the same typed key on
+      // both sides of the join between extracted calls and prepared filters.
+      def matches = individuals_by_id[sample_to_individual[sample.sample_id]?.toString()]
+      if (matches?.size() != 1) error "${sampleContext}: expected exactly one matching individual_id."
       def round1 = parseBarcodeIds(sample.barcode_ids, 'barcode_ids', sampleContext)
       round1.ids.each { barcodeId ->
         if (!barcode_seq_by_id.containsKey(barcodeId)) {
@@ -456,7 +479,7 @@ workflow {
       [
         run_id: run.run_id,
         sample_id: sample.sample_id,
-        individual_id: sample_to_individual[sample.sample_id],
+        individual_id: matches.first().individual_id,
         barcode_ids: round1.raw,
         barcode_ids_parsed: round1,
         barcode_ids_round2: round2?.raw,
@@ -889,7 +912,7 @@ workflow {
   prepareGermlineCoverageFilters(prepareGermlineCoverageFilters_input_ch)
 
   //******************
-  // processGermlineBAMs
+  // prepareRegionFilters
   //******************
 
   // Create input channel
@@ -961,11 +984,43 @@ workflow {
     }
     .unique()
 
-  // Create input channel
+  // Prepare once per individual, chromgroup and effective set of static filters.
+  // The directory is private to the entry, not a global cache_artifacts filename.
+  filterPlans = [:]
+  run_sample_configs.collect { it.individual_id }.unique().each { id ->
+    chromgroups_filtergroups_list.each { chromgroup, filtergroup ->
+      def threshold = params.filtergroups.find { it.filtergroup == filtergroup }.min_germlineBAM_TotalReads
+      def coverage = coverageConfigurations.find { it.individual_id == id && it.threshold == threshold }
+      def settings = [
+        individual: id, chromgroup: chromgroup, chroms: params.chromgroups.find { it.chromgroup == chromgroup }.chroms,
+        reference: referenceEntry.key, summary: referenceSummaryEntry.key,
+        variants: vcfEntries[id].key, germline_vcf_types: params.germline_vcf_types,
+        coverage: coverageEntries[coverage.product].key, min_germlineBAM_TotalReads: threshold,
+        read_filters: applicableRegionFilters(params.region_filters, 'read_filters', chromgroup, filtergroup, regionEntries),
+        genome_filters: applicableRegionFilters(params.region_filters, 'genome_filters', chromgroup, filtergroup, regionEntries)
+      ]
+      def entry = makeCacheEntry.call('filter-resources', 'prepareFilterResources', settings, [:],
+        ['prepareFilterResources.R', 'filterResources.R'], [])
+      if (!filterPlans.containsKey(entry.key)) {
+        filterPlans[entry.key] = [individual: id, chromgroup: chromgroup, filtergroups: [], entry: entry]
+      }
+      filterPlans[entry.key].filtergroups << filtergroup
+    }
+  }
+  filterPlans_ch = channel.fromList(filterPlans.values().toList())
+    .map { plan -> tuple(plan.individual, plan.chromgroup, plan.filtergroups, plan.entry) }
+  prepareFilterResources(filterPlans_ch, prepareFilters_done)
+
+  // Pass the immutable keyed directory as a value so resume tracks the exact
+  // preparation, without staging all of its files again in each chunk.
+  preparedFilters_ch = prepareFilterResources.out
+    .flatMap { id, chromgroup, filtergroups, entry ->
+      filtergroups.collect { filtergroup -> tuple(id, chromgroup, filtergroup, "${entry.directory}/filters".toString()) }
+    }
   filterCallsChunkChromgroupFiltergroup_input_ch = extractCallsChunk.out
-      .combine(channel.fromList(chromgroups_filtergroups_list))
-      .map { individual_id, sample_id, extractCallsFile, chunkID, effectiveChunks, chromgroup, filtergroup ->
-        tuple(individual_id, sample_id, extractCallsFile, chunkID, effectiveChunks, chromgroup, filtergroup, config_signatures.filterCallsChunkChromgroupFiltergroup)
+      .combine(preparedFilters_ch, by: 0)
+      .map { individual_id, sample_id, extractCallsFile, chunkID, effectiveChunks, chromgroup, filtergroup, preparedDir ->
+        tuple(individual_id, sample_id, extractCallsFile, chunkID, effectiveChunks, chromgroup, filtergroup, preparedDir, config_signatures.filterCallsChunkChromgroupFiltergroup)
       }
 
   // Run process
@@ -1802,6 +1857,33 @@ process extractCallsChunk {
     """
 }
 
+// All filtergroups in this task have the same applicable rules and threshold.
+process prepareFilterResources {
+    cpus 1
+    memory '16 GB'
+    time '1h'
+    tag { "prepareFilterResources: ${individual_id} ${chromgroup} ${filtergroups.join(',')}" }
+    container "${params.hidefseq_container}"
+    cache false // Verify the complete bundle on every launch, including resumes.
+
+    afterScript {
+      generateAfterScript(sharedLogsDir(), "${task.process}.${individual_id}.${chromgroup}.${filtergroups.first()}.command.log")
+    }
+
+    input:
+      tuple val(individual_id), val(chromgroup), val(filtergroups), val(entry)
+      val(ready)
+
+    output:
+      tuple val(individual_id), val(chromgroup), val(filtergroups), val(entry)
+
+    script:
+    def buildCommand = """
+    prepareFilterResources.R -c ${shellQuote(params.paramsFileName)} -i ${shellQuote(individual_id)} -g ${shellQuote(chromgroup)} -v ${shellQuote(filtergroups.first())} -o filters
+    """
+    cachedBuild(entry, ['filters'], buildCommand)
+}
+
 /*
   filterCallsChunkChromgroupFiltergroup: Run filterCalls.R for each analysis chunk, chromgroup, filtergroup combination
 */
@@ -1832,14 +1914,14 @@ process filterCallsChunkChromgroupFiltergroup {
     }
 
     input:
-      tuple val(individual_id), val(sample_id), path(extractCallsFile), val(chunkID), val(effectiveChunks), val(chromgroup), val(filtergroup), val(config_sig)
+      tuple val(individual_id), val(sample_id), path(extractCallsFile), val(chunkID), val(effectiveChunks), val(chromgroup), val(filtergroup), val(preparedDir), val(config_sig)
 
     output:
       tuple val(individual_id), val(sample_id), val(chromgroup), val(filtergroup), val(chunkID), path("${params.analysis_id}.${individual_id}.${sample_id}.${chromgroup}.${filtergroup}.filterCalls.chunk${chunkID}.qs2"), val(effectiveChunks)
 
     script:
     """
-    filterCalls.R -c ${shellQuote(params.paramsFileName)} -s ${sample_id} -g ${chromgroup} -v ${filtergroup} -f ${extractCallsFile} -o ${params.analysis_id}.${individual_id}.${sample_id}.${chromgroup}.${filtergroup}.filterCalls.chunk${chunkID}.qs2
+    filterCalls.R -c ${shellQuote(params.paramsFileName)} -s ${sample_id} -g ${chromgroup} -v ${filtergroup} -p ${shellQuote(preparedDir)} -f ${extractCallsFile} -o ${params.analysis_id}.${individual_id}.${sample_id}.${chromgroup}.${filtergroup}.filterCalls.chunk${chunkID}.qs2
     """
 }
 
